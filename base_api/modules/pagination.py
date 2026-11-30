@@ -262,7 +262,6 @@ def paginated_stream(
 
     async def generate():
         number = start_page
-        current = page_url(number)
         visited, signatures, seen_items = set(), set(), set()
         summary.status = "running"
         can_end_on_error = verify_first and start_page > 1
@@ -287,6 +286,8 @@ def paginated_stream(
                 first_signature = _page_signature(first_rows)
                 if first_signature:
                     signatures.add(first_signature)
+            # First-page navigation can resolve a canonical listing URL.
+            current = page_url(number)
             while True:
                 key = _identity(current)
                 if key in visited:

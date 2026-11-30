@@ -224,6 +224,9 @@ async def download(provider, core, *, load_error=None, use_hls=True):
     if name == "youporn":
         return await provider.Video.download(media, configuration=hls, backup_configuration=raw)
     if name == "eporner":
+        core.request = AsyncMock(return_value=SimpleNamespace(
+            url=media.get_url_by_quality(), headers={"Content-Type": "video/mp4"},
+        ))
         return await provider.Video.download(media, configuration=raw, mode="mp4")
     config = raw if name in ("hqporner", "porntrex", "xfreehd") else hls
     return await provider.Video.download(media, configuration=config)

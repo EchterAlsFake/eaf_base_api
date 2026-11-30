@@ -1,3 +1,7 @@
+# 4.3.1 — 2026-11-30
+
+- Build the starting page URL after first-page validation so providers can use the canonical listing URL.
+
 # 4.3.0
 
 Release 4.3.0
