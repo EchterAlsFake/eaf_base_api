@@ -102,3 +102,27 @@ async def test_exhausted_request_logs_last_error_traceback(caplog, monkeypatch):
     assert record.exc_info[1] is original
     assert record.exc_info[2] is not None
     assert "NetworkRequestError: connection reset" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_transport_logs_only_actual_retries_and_one_terminal_traceback(caplog):
+    config = RuntimeConfig()
+    config.request_attempts = 2
+    config.request_retry_initial_delay = config.request_retry_jitter = 0
+    core = BaseCore(config)
+    error = NetworkRequestError("connection reset")
+    core.session = SimpleNamespace(headers={}, cookies=Cookies(), request=AsyncMock(side_effect=error))
+    url = "https://example.test/"
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RequestRetriesExhausted):
+        await core.request(url)
+    assert [r.levelname for r in caplog.records] == ["WARNING", "ERROR"]
+    assert "attempt 1/2" in caplog.records[0].getMessage()
+    assert caplog.records[0].exc_info is None
+    assert caplog.records[1].exc_info[1] is error
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(NetworkRequestError):
+        await core.request(url, method="POST")
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info[1] is error

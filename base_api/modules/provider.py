@@ -31,8 +31,6 @@ async def fetch_content(core, url: str, *, logger, owner=None, get_json=False,
                     raise error_types.NotFound("Resource redirected to the site homepage", url=url)
                 if after.path.rstrip("/") in {"/login", "/signin", "/register", "/registerstep1", "/user/login"}:
                     raise errors.AccessDeniedError("Resource redirected to an account access page")
-            if (isinstance(resolved, str) and owner is not None
-                    and getattr(owner, "url", None) == url and same_site_url(url, resolved)):
                 owner.resolved_url = resolved
             return json.loads(content, strict=False) if get_json else content
         except errors.DownloadCancelled:

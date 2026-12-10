@@ -18,6 +18,7 @@ class RuntimeConfig:
         self.response_cache_ttl: float = 300.0
         self.segment_cache_size_bytes: int = 8 * 1024 * 1024
         self.segment_cache_ttl: float = 300.0
+        self.hls_initial_stall_timeout: int = 1  # Seconds. Zero disables early retry.
         self.request_attempts: int = 4
         self.request_retry_initial_delay: float = 0.5
         self.request_retry_max_delay: float = 30.0
@@ -74,7 +75,6 @@ class DownloadConfigHLS(BaseConfigDownload):
     cleanup_on_stop: bool = True
     keep_segment_dir: bool = False
     callback_remux: callback_hint = None
-    ios_support: bool = False
 
 
 @dataclass

@@ -1,14 +1,11 @@
 import os
-import sys
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Union
-from curl_cffi.requests import post
 
 
 # ContextVars keep concurrent media operations separate, including to_thread work.
-_operation = ContextVar("eaf_log_operation", default=(None, None))
+_operation: ContextVar[tuple[str | None, str | None]] = ContextVar("eaf_log_operation", default=(None, None))
 
 
 def class_name(owner: object) -> str:
@@ -30,14 +27,19 @@ def log_context(owner: object | None = None, url: str | None = None):
 class ContextLogger(logging.LoggerAdapter):
     """Include the API class and URL even with an application's own formatter."""
 
-    def process(self, msg, kwargs):
+    def log(self, level, msg, *args, **kwargs):
+        if not self.isEnabledFor(level):
+            return
         active_class, active_url = _operation.get()
         context = {"class_name": active_class or self.extra.get("class_name", "-"),
                    "url": active_url or "-"}
         context.update(kwargs.get("extra") or {})
         kwargs["extra"] = context
-        prefix = f"[class={context['class_name']} url={context['url']}]".replace("%", "%%")
-        return f"{prefix} {msg}", kwargs
+        prefix = f"[class={context['class_name']} url={context['url']}]"
+        if args:
+            prefix = prefix.replace("%", "%%")
+        kwargs["stacklevel"] = kwargs.get("stacklevel", 1) + 1
+        self.logger.log(level, f"{prefix} {msg}", *args, **kwargs)
 
 
 def get_logger(name: str, owner: object | None = None) -> ContextLogger:
@@ -53,39 +55,16 @@ def get_log_file_path(filename: str = "app.log") -> str:
         return os.path.join(os.environ.get("HOME", ""), filename)
     return filename
 
-def send_log_message(ip: str, port: Union[int, str], message: str) -> None:
-    try:
-        url = f"https://{ip}:{port}/feedback"
-        post(url, json={"message": message}, timeout=5, impersonate="chrome110")
-    except Exception as e:
-        print(f"Failed to send log to {ip}:{port} - {e}", file=sys.stderr)
-
-class HTTPLogHandler(logging.Handler):
-    """Custom log handler that sends logs to a remote HTTP server."""
-    def __init__(self, ip: str, port: Union[int, str]) -> None:
-        super().__init__()
-        self.ip = ip
-        self.port = port
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            log_entry = self.format(record)
-            send_log_message(self.ip, self.port, log_entry)
-        except Exception:
-            self.handleError(record)
-
 
 def configure_app_logging(
     logger_name: str | None = None,
     log_file: str | None = None,
     level: int = logging.INFO,
-    http_ip: str | None = None,
-    http_port: str | int | None = None,
+    *,
     overwrite_file: bool = False
 ) -> logging.Logger:
     """
-    Opinionated helper to set up logging.
-    Call this ONCE at the start of your main application.
+    Configure console logging and an optional local log file at application startup.
     """
     # If logger_name is None, it configures the Root Logger (captures everything)
     logger = logging.getLogger(logger_name)
@@ -108,10 +87,5 @@ def configure_app_logging(
         fh = logging.FileHandler(log_file, mode=file_mode)
         fh.setFormatter(formatter)
         logger.addHandler(fh)
-
-    if http_ip and http_port and HTTPLogHandler not in existing_handler_types:
-        http_handler = HTTPLogHandler(http_ip, http_port)
-        http_handler.setFormatter(formatter)
-        logger.addHandler(http_handler)
 
     return logger

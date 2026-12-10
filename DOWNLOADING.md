@@ -32,6 +32,20 @@ segments. A cancelled HLS download raises `DownloadCancelled` unless
 `return_report=True`. Successful downloads remove the state file; retained
 segment directories can then be purged by the application.
 
+Each HLS segment uses one HTTP retry budget. `RuntimeConfig.request_attempts`
+includes the first GET and defaults to four. A 404 marks the segment missing
+after one request. A 429 honors the server's `Retry-After` delay.
+
+When a retry is available, the first GET allows about one second to connect or
+recover from a stalled transfer (below one byte per second). A first connection
+failure or timeout retries immediately, subject to the configured request
+spacing. A segment that is transferring data can take the full configured
+`timeout` to finish. Later attempts use that same full per-request timeout and
+the usual backoff. Set `RuntimeConfig.hls_initial_stall_timeout` to a different
+number of whole seconds, or to `0` to disable the early retry. curl checks
+transfer speed periodically, so the observed retry can come a little later
+than the threshold.
+
 ## Direct files (RAW)
 
 ```python

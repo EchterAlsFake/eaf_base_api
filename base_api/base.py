@@ -5,19 +5,18 @@ import time
 import hashlib
 import string
 import shutil
-import subprocess
-from pathlib import Path
 import asyncio
 import inspect
 import logging
-import traceback
 import threading
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from enum import StrEnum
 from urllib.parse import urljoin
 from dataclasses import MISSING, dataclass, field, fields
-from curl_cffi import CurlOpt # Used for DNS over HTTPS
+from curl_cffi import Curl, CurlOpt
+from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
 from curl_cffi.requests.errors import RequestsError
 from curl_cffi.requests import AsyncSession, Response
 from cachetools import TTLCache
@@ -57,7 +56,26 @@ if TYPE_CHECKING:
     import m3u8
 
 
-REGEX_CHALLENGE = re.compile(r'var p=(\d+); var s=(\d+);.*?(\d+):1;', re.DOTALL)
+# Keep the public fetch/request override points available to provider transports.
+_segment_request: ContextVar[tuple[int, str] | None] = ContextVar("hls_segment_request", default=None)
+_initial_stall_seconds: ContextVar[int] = ContextVar("hls_initial_stall_seconds", default=0)
+
+
+class _CoreSession(AsyncSession):
+    async def pop_curl(self) -> Curl:
+        curl = await super().pop_curl()
+        # curl_cffi resets each handle before returning it to the pool. Apply
+        # these per-transfer options only after this request owns the handle.
+        seconds = _initial_stall_seconds.get()
+        if seconds:
+            try:
+                curl.setopt(CurlOpt.CONNECTTIMEOUT_MS, seconds * 1000)
+                curl.setopt(CurlOpt.LOW_SPEED_LIMIT, 1)
+                curl.setopt(CurlOpt.LOW_SPEED_TIME, seconds)
+            except BaseException:
+                self.release_curl(curl)
+                raise
+        return curl
 
 
 class _ChallengeRetry(NetworkRequestError):
@@ -402,6 +420,29 @@ def _media_schema(model_type: type[Any]) -> _MediaSchema:
     return schema # Return the final scheme
 
 
+@dataclass(eq=False, slots=True)
+class _SourceLoad:
+    """One running loader and the other loaders it currently awaits."""
+
+    task: asyncio.Task[None] = field(init=False)
+    dependencies: list[_SourceLoad] = field(default_factory=list)
+
+    def depends_on(self, other: _SourceLoad) -> bool:
+        pending = [self]
+        seen = set()
+        while pending:
+            load = pending.pop()
+            if load is other:
+                return True
+            if load not in seen:
+                seen.add(load)
+                pending.extend(load.dependencies)
+        return False
+
+
+_active_load: ContextVar[_SourceLoad | None] = ContextVar("active_media_load", default=None)
+
+
 @dataclass(slots=True, kw_only=True, repr=False)
 class BaseMedia:
     """
@@ -440,7 +481,7 @@ class BaseMedia:
     _source_errors: dict[str, BaseException] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    _source_tasks: dict[str, asyncio.Task[None]] = field(
+    _source_tasks: dict[str, _SourceLoad] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
@@ -715,20 +756,31 @@ class BaseMedia:
             if state is LoadState.FAILED and not retry_failed:
                 raise errors[source]
 
-            task = tasks.get(source)
-            if task is None:
+            load = tasks.get(source)
+            if load is None or load.task.cancelled():
                 states[source] = LoadState.LOADING
-                task = asyncio.create_task(
-                    self._execute_source_loader(source),
+                load = _SourceLoad()
+                load.task = asyncio.create_task(
+                    self._execute_source_loader(source, load),
                     name=f"{type(self).__name__}:{source}:{self.url}",
                 )
-                tasks[source] = task
+                tasks[source] = load
 
-        # Direct awaiting intentionally propagates cancellation into the shared
-        # source task. This keeps source I/O inside the lifetime of its callers.
-        await task
+        parent = _active_load.get()
+        if parent is None:
+            await load.task
+            return
+        if load.depends_on(parent):
+            raise LoaderConfigurationError(
+                f"Circular media loader dependency at {type(self).__name__}.{source}"
+            )
+        parent.dependencies.append(load)
+        try:
+            await load.task
+        finally:
+            parent.dependencies.remove(load)
 
-    async def _execute_source_loader(self, source: str) -> None:
+    async def _execute_source_loader(self, source: str, load: _SourceLoad) -> None:
         """Execute, validate, and atomically commit one source loader."""
         with log_context(self, self.url):
             model_name = type(self).__name__
@@ -742,7 +794,11 @@ class BaseMedia:
                         self.url,
                         "the configured loader must be async and return an awaitable",
                     )
-                raw_result = await awaitable
+                token = _active_load.set(load)
+                try:
+                    raw_result = await awaitable
+                finally:
+                    _active_load.reset(token)
                 result = self._validate_loader_result(source, raw_result)
 
                 lock = object.__getattribute__(self, "_load_lock")
@@ -1043,14 +1099,11 @@ class Helper(Generic[MediaT]):
         log_name: str = "base_api.helper",
         log_file: str | None = None,
         log_level: int | None = None,
-        http_ip: str | None = None,
-        http_port: int | str | None = None,
     ) -> None:
         self.core = core # The Networking Backend
         self.constructor = constructor # The class that takes the data as input (dataclass) defined by each API
-        if log_file or http_ip:
-            configure_app_logging(log_name, log_file=log_file, level=log_level if log_level is not None else logging.INFO,
-                                  http_ip=http_ip, http_port=http_port)
+        if log_file:
+            configure_app_logging(log_name, log_file=log_file, level=log_level if log_level is not None else logging.INFO)
         self.logger = logger or get_logger(log_name, constructor)
         if not isinstance(self.logger, ContextLogger):
             self.logger = ContextLogger(self.logger, {})
@@ -1428,16 +1481,6 @@ class Helper(Generic[MediaT]):
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    # Some callers yield or skip terminal failures instead of raising
-                    # them. Log while the exception is actively handled so its real
-                    # traceback, including the originating source line, is never lost.
-                    self.logger.exception(
-                        "Exception while processing %s %s on attempt %s/%s",
-                        stage.value,
-                        url,
-                        attempt,
-                        retry_policy.max_attempts,
-                    )
                     context = ScrapeErrorContext(
                         stage=stage,
                         url=url,
@@ -1480,6 +1523,16 @@ class Helper(Generic[MediaT]):
                             await asyncio.sleep(delay)
                         continue
 
+                    # Some callers yield or skip terminal failures instead of raising
+                    # them. Log while the exception is actively handled so its real
+                    # traceback, including the originating source line, is never lost.
+                    self.logger.exception(
+                        "Exception while processing %s %s on attempt %s/%s",
+                        stage.value,
+                        url,
+                        attempt,
+                        retry_policy.max_attempts,
+                    )
                     # A handler cannot create an unbounded retry loop. RETRY on the
                     # final permitted attempt falls back to the configured mode.
                     if action is ErrorAction.RETRY:
@@ -1577,7 +1630,6 @@ class BaseCore:
     ) -> None:
         self.lock = asyncio.Lock()
         self._delay_lock = asyncio.Lock()
-        self._cache_flight_lock = asyncio.Lock()
         self._inflight_text_requests: dict[RequestCacheKey, asyncio.Future[str]] = {}
         self.latest_key: str | None = None
         self.latest_key_time: float = 0.0
@@ -1607,11 +1659,9 @@ class BaseCore:
         if session is not None:
             await session.close()
 
-    def enable_logging(self, log_file: str | None = None, level: int = logging.DEBUG, log_ip:
-    str | None = None, log_port: int | str | None = None) -> None:
-        """Enables logging dynamically for this module."""
-        configure_app_logging(__name__, log_file=log_file, level=level, http_ip=log_ip,
-                              http_port=log_port)
+    def enable_logging(self, log_file: str | None = None, level: int = logging.DEBUG) -> None:
+        """Enable console logging and an optional local log file for this module."""
+        configure_app_logging(__name__, log_file=log_file, level=level)
         self.logger = get_logger(__name__, self)
 
     def initialize_session(self) -> None:
@@ -1660,7 +1710,7 @@ class BaseCore:
             u, p = proxy_auth_str.split(":", 1)
             p_auth = (u, p)
 
-        self.session = cast(Any, AsyncSession)(
+        self.session = cast(Any, _CoreSession)(
             interface=self.configuration.interface,
             proxy=proxy,
             timeout=self.configuration.timeout,
@@ -1695,29 +1745,6 @@ class BaseCore:
                     self.logger.debug("Enforcing delay of %.2f seconds.", sleep_time)
                     await asyncio.sleep(sleep_time)
                 self.last_request_time = time.monotonic()
-
-    def _merged_headers(self, override: Dict[str, str] | None) -> Dict[str, Any]:
-        """
-        Create request headers from current session headers + optional overrides.
-        Overrides win, session headers are the base.
-        """
-        self.initialize_session()
-        session = self.session
-        assert session is not None
-        headers: Dict[str, Any] = cast(Dict[str, Any], cast(Any, dict(session.headers)))
-        if override:
-            headers.update(override)
-        return headers
-
-    def _merged_cookies(self, override: Dict[str, str] | None) -> Dict[str, Any]:
-        """Same as above, but for cookies"""
-        self.initialize_session()
-        session = self.session
-        assert session is not None
-        cookies: Dict[str, Any] = cast(Dict[str, Any], cast(Any, session.cookies.get_dict()))
-        if override:
-            cookies.update(override)
-        return cookies
 
     async def request(
         self,
@@ -1775,6 +1802,8 @@ class BaseCore:
         request_method = method.upper()
         req_timeout = timeout if timeout is not None else self.configuration.timeout
         max_attempts = max(1, int(self.configuration.request_attempts))
+        is_segment = request_method == "GET" and _segment_request.get() == (id(self), url)
+        first_stall = self.configuration.hls_initial_stall_timeout if is_segment and max_attempts > 1 else 0
         method_is_retryable = request_method in {
             "GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"
         } or retry_non_idempotent
@@ -1794,7 +1823,7 @@ class BaseCore:
             )
 
         exponential_wait = wait_exponential_jitter(
-            initial=self.configuration.request_retry_initial_delay,
+            multiplier=self.configuration.request_retry_initial_delay,
             max=self.configuration.request_retry_max_delay,
             exp_base=self.configuration.request_multiplier,
             jitter=self.configuration.request_retry_jitter,
@@ -1804,13 +1833,26 @@ class BaseCore:
             error = retry_state.outcome.exception() if retry_state.outcome else None
             if isinstance(error, _ChallengeRetry):
                 return 0.0
+            if (first_stall > 0 and retry_state.attempt_number == 1
+                    and isinstance(error, (CurlConnectionError, CurlTimeout))):
+                return 0.0
             if isinstance(error, RateLimitError) and error.retry_after is not None:
                 return max(0.0, error.retry_after)
             return cast(float, exponential_wait(retry_state))
 
+        def log_retry(retry_state: Any) -> None:
+            error = retry_state.outcome.exception()
+            if not isinstance(error, _ChallengeRetry):
+                self.logger.warning(
+                    "Retrying %s %s after attempt %s/%s in %.3fs: %s",
+                    request_method, url, retry_state.attempt_number, max_attempts,
+                    retry_state.next_action.sleep, error,
+                )
+
         retryer = AsyncRetrying(
             stop=stop_after_attempt(max_attempts),
             wait=retry_wait,
+            before_sleep=log_retry,
             retry=retry_if_exception(should_retry),
             reraise=False,
         )
@@ -1820,7 +1862,6 @@ class BaseCore:
                 with attempt:
                     try:
                         await self.enforce_delay()
-                        req_headers = self._merged_headers(headers)
                         async with self.lock:
                             # Pornhub requires a cooldown after computing KEY.
                             # All requests share its deadline; late responses do
@@ -1837,20 +1878,30 @@ class BaseCore:
                             # Snapshot before sending: a late response may belong
                             # to the cookie generation preceding another solve.
                             challenge_generation = self._challenge_generation
-                            req_cookies = self._merged_cookies(cookies)
 
                         self.total_requests += 1
-                        response = await cast(Any, session).request(
-                            method=cast(Any, request_method),
-                            url=url,
-                            timeout=req_timeout,
-                            allow_redirects=allow_redirects,
-                            data=data,
-                            json=json_data,
-                            params=params,
-                            headers=req_headers,
-                            cookies=req_cookies,
-                        )
+                        stall = first_stall if attempt.retry_state.attempt_number == 1 else 0
+                        token = _initial_stall_seconds.set(max(0, stall))
+                        try:
+                            response = await cast(Any, session).request(
+                                method=cast(Any, request_method),
+                                url=url,
+                                timeout=req_timeout,
+                                allow_redirects=allow_redirects,
+                                data=data,
+                                json=json_data,
+                                params=params,
+                                headers=headers,
+                                cookies=cookies,
+                            )
+                        except CurlTimeout as error:
+                            # A CDN can send an error status and then stall on its
+                            # error page. Honor that status and any Retry-After.
+                            if not is_segment or error.response is None or error.response.status_code < 400:
+                                raise
+                            response = error.response
+                        finally:
+                            _initial_stall_seconds.reset(token)
 
                         status = response.status_code
 
@@ -1900,11 +1951,11 @@ class BaseCore:
                                             self._challenge_ready_at = self.latest_key_time + 1.5
                                             session.cookies.set("KEY", cookie_value, domain=".pornhub.com", path="/")
                                             self._challenge_generation += 1
-                                            self.logger.info("RESOLVED CHALLENGE! Injected cookie: %s", cookie_value)
+                                            self.logger.info("Challenge resolved. Updated session cookie.")
 
                                             try:
                                                 self.cache.invalidate_url(url)
-                                            except (KeyError, Exception):
+                                            except Exception:
                                                 pass
 
                                             raise _ChallengeRetry("Retrying request after solving challenge.")
@@ -1919,6 +1970,8 @@ class BaseCore:
 
 
                         if 200 <= status < 300:
+                            if is_segment and not response.content:
+                                raise NetworkRequestError("HLS segment response has an empty body")
                             self.logger.debug("Successfully fetched URL: %s", url)
                             return response
 
@@ -1935,17 +1988,11 @@ class BaseCore:
                             retry_after = parse_retry_after(
                                 logger=self.logger, response=response
                             )
-                            if retry_after is not None:
-                                self.logger.warning(
-                                    "Rate limited (429). Server requested %ss pause.",
-                                    retry_after,
-                                )
                             raise RateLimitError(
                                 "429 Rate Limited", retry_after=retry_after, url=url
                             )
 
                         if 500 <= status < 600:
-                            self.logger.warning("Server error %s on %s. Retrying...", status, url)
                             raise HTTPStatusError(f"Server error {status}", status_code=status, url=url)
 
                         self.logger.info("HTTP %s for %s.", status, url)
@@ -1958,23 +2005,20 @@ class BaseCore:
                         # failure. The retry controller still bounds replays.
                         raise
                     except RequestsError as e:
+                        if is_segment and isinstance(e, CurlTimeout):
+                            raise
                         err_str = str(e).lower()
-                        self.logger.error("Request error for URL %s: %s", url, e, exc_info=True)
                         if "certificate verify failed" in err_str:
                             raise ProxySSLError("Proxy has an invalid SSL certificate, set 'verify = False' in config") from e
                         elif "cookie conflict" in err_str:
                             raise UnknownError(f"Cookie conflict during request to {url}: {e}") from e
                         elif "proxy" in err_str:
                             raise InvalidProxy("Proxy error when trying a request, aborting!") from e
-                        elif "timeout" in err_str or "read" in err_str:
-                            self.logger.error("Timeout for URL %s: %s", url, e, exc_info=True)
                         raise
                     except (BaseScraperError, ResourceGone, ProxySSLError, InvalidProxy, UnknownError):
-                        self.logger.exception("Request failed: %s %s", method, url)
                         raise
 
                     except Exception as e:
-                        self.logger.exception("Unexpected request error for %s: %s", url, e)
                         raise UnknownError(f"Unexpected error for URL {url}: {e}") from e
 
         except RetryError as re_err:
@@ -1987,6 +2031,12 @@ class BaseCore:
                 exc_info=(type(last_error), last_error, last_error.__traceback__),
             )
             raise RequestRetriesExhausted(url, max_attempts, last_error) from last_error
+
+        except _ChallengeRetry:
+            raise
+        except Exception:
+            self.logger.exception("Request failed: %s %s", request_method, url)
+            raise
 
         raise RuntimeError("request retry controller exited without an outcome")
 
@@ -2002,11 +2052,17 @@ class BaseCore:
         headers: Dict[str, str] | None,
         cookies: Dict[str, str] | None,
     ) -> RequestCacheKey:
-        merged_headers = {
-            str(key).lower(): value
-            for key, value in self._merged_headers(headers).items()
-        }
-        merged_cookies = self._merged_cookies(cookies)
+        self.initialize_session()
+        session = self.session
+        assert session is not None
+        merged_headers = {key.lower(): value for key, value in session.headers.items()}
+        merged_headers.update((key.lower(), value) for key, value in (headers or {}).items())
+        # Preserve scope and same-name cookies in the cache identity. curl handles
+        # their domain, path, expiry and Secure rules when sending the request.
+        session_cookies = [
+            (c.domain, c.domain_specified, c.path, c.secure, c.name, c.value)
+            for c in session.cookies.jar if not c.is_expired()
+        ]
         return RequestCacheKey(
             method=method.upper(),
             url=url,
@@ -2014,11 +2070,11 @@ class BaseCore:
             params_fingerprint=_cache_fingerprint(params),
             body_fingerprint=_cache_fingerprint((data, json_data)),
             headers_fingerprint=_cache_fingerprint(merged_headers),
-            cookies_fingerprint=_cache_fingerprint(merged_cookies),
+            cookies_fingerprint=_cache_fingerprint((session_cookies, cookies or {})),
         )
 
     @staticmethod
-    def _decode_response(response: Response, url: str, logger: logging.Logger) -> str:
+    def _decode_response(response: Response, url: str, logger: logging.Logger | logging.LoggerAdapter) -> str:
         raw_content = cast(bytes, response.content)
         encoding = getattr(response, "encoding", None) or "utf-8"
         try:
@@ -2063,30 +2119,19 @@ class BaseCore:
                 cookies=cookies,
             )
 
-        if key is not None and cache_policy is CachePolicy.USE:
-            cached = self.cache.get_response(key)
-            if cached is not None:
-                self.logger.info("Fetched content for %s from cache.", url)
-                return cached
-
-        leader = True
         pending: asyncio.Future[str] | None = None
         if key is not None:
-            async with self._cache_flight_lock:
-                if cache_policy is CachePolicy.USE:
-                    cached = self.cache.get_response(key)
-                    if cached is not None:
-                        return cached
-                pending = self._inflight_text_requests.get(key)
-                if pending is None:
-                    pending = asyncio.get_running_loop().create_future()
-                    self._inflight_text_requests[key] = pending
-                else:
-                    leader = False
-
-        if not leader:
-            assert pending is not None
-            return await asyncio.shield(pending)
+            if cache_policy is CachePolicy.USE:
+                cached = self.cache.get_response(key)
+                if cached is not None:
+                    self.logger.debug("Fetched content for %s from cache.", url)
+                    return cached
+            # Lookup and registration run without yielding on the session's event loop.
+            pending = self._inflight_text_requests.get(key)
+            if pending is not None:
+                return await asyncio.shield(pending)
+            pending = asyncio.get_running_loop().create_future()
+            self._inflight_text_requests[key] = pending
 
         try:
             response = await self.request(
@@ -2124,9 +2169,7 @@ class BaseCore:
             raise
         finally:
             if key is not None:
-                async with self._cache_flight_lock:
-                    if self._inflight_text_requests.get(key) is pending:
-                        self._inflight_text_requests.pop(key, None)
+                self._inflight_text_requests.pop(key, None)
 
     async def fetch_bytes(
         self,
@@ -2404,7 +2447,11 @@ class BaseCore:
             if stop_event is not None and stop_event.is_set():
                 return url, b"", False # Stopping the download here
 
-            content = await self.fetch_bytes(url, timeout=timeout)
+            token = _segment_request.set((id(self), url))
+            try:
+                content = await self.fetch_bytes(url, timeout=timeout)
+            finally:
+                _segment_request.reset(token)
             return url, content, True
         except DownloadCancelled:
             raise
@@ -2486,8 +2533,6 @@ class BaseCore:
             callback = configuration.callback
             callback_remux = configuration.callback_remux
             stop_event = configuration.stop_event
-            ios_support = configuration.ios_support
-            timeout = timeout
             pre_resolved_m3u8_url = pre_resolved_m3u8
 
             self.logger.info(
@@ -2620,23 +2665,22 @@ class BaseCore:
             if progressed:
                 self.logger.info(f"Resume progress: already_downloaded={progressed}/{n}")
 
-            target_indices = [i for i in range(n) if not downloaded[i]] # The segments we still need to fetch
+            target_indices = deque(i for i in range(n) if not downloaded[i]) # The segments we still need to fetch
             self.logger.info(f"Target segments to download: {len(target_indices)}/{n}")
 
             tmp_path = f"{path}.tmp" # Creates a temporary path where we write stuff to
             cancelled = False # This is the cancellation event that stops the download
-            max_seg_retries = max(4, int(getattr(self.configuration, "request_attempts", 4))) # Maximum retries to get segments
             progress_log_step = max(1, n // 20)
             next_progress_log = ((progressed // progress_log_step) + 1) * progress_log_step
 
             if stop_event is not None and stop_event.is_set():
                 cancelled = True
-                target_indices = [] # Empty list stops the download :)
+                target_indices.clear()
                 self.logger.warning("Stop event already set; cancelling before scheduling segments.")
 
             if target_indices:
                 workers = max(1, min(max_workers, len(target_indices)))
-                parts: List[bytes | None] | None = None
+                parts: dict[int, bytes] = {}
                 next_to_write = 0
                 out_fp = None
                 self.logger.info(
@@ -2644,7 +2688,6 @@ class BaseCore:
                 )
 
                 if not segment_dir:
-                    parts = [None] * n
                     out_fp = cast(Any, open(tmp_path, "wb"))
                     self.logger.debug(f"Using in-memory segment assembly. tmp_path={tmp_path}")
                 else:
@@ -2653,56 +2696,34 @@ class BaseCore:
                 segment_tasks: set[asyncio.Task[Tuple[int, bool, bytes]]] = set()
                 stop_waiter: asyncio.Task[bool] | None = None
                 try:
-                    # Use asyncio.gather to fetch segments concurrently instead of ThreadPoolExecutor
-
-                    # Create a semaphore to limit concurrent requests
-                    semaphore = asyncio.Semaphore(workers)
-
-                    async def fetch_segment_with_semaphore(idx: int, url: str) -> Tuple[int, bool, bytes]:
-                        async with semaphore:
-                            if stop_event is not None and stop_event.is_set():
-                                return idx, False, b""
-
-                            # Handle retries inside the coroutine
-                            for attempt in range(max_seg_retries + 1):
-                                if stop_event is not None and stop_event.is_set():
-                                    return idx, False, b""
-
-                                try:
-                                    _, segment_data, is_success = await self.download_segment(url, timeout, stop_event)
-                                    if is_success and segment_data:
-                                        return idx, True, segment_data
-                                except DownloadCancelled:
-                                    raise
-                                except Exception as exception:
-                                    self.logger.exception("Worker failed for segment %s (%s): %s", idx, url, exception)
-
-                                if attempt < max_seg_retries:
-                                    self.logger.warning(
-                                        "Segment %s (%s) failed; retrying %s/%s", idx, url, attempt + 1, max_seg_retries
-                                    )
-                                    await asyncio.sleep(min(0.5 * (1.5 ** attempt), 3.0))
-                                else:
-                                    self.logger.error(
-                                        "Segment %s (%s) failed after %s retries", idx, url, attempt
-                                    )
+                    async def fetch_segment(idx: int, url: str) -> Tuple[int, bool, bytes]:
+                        if stop_event is not None and stop_event.is_set():
+                            return idx, False, b""
+                        try:
+                            _, data, success = await self.download_segment(url, timeout, stop_event)
+                            return idx, success and bool(data), data
+                        except DownloadCancelled:
+                            raise
+                        except Exception:
+                            self.logger.exception("Worker failed for segment %s (%s)", idx, url)
                             return idx, False, b""
 
-                    segment_tasks = {
-                        asyncio.create_task(
-                            fetch_segment_with_semaphore(i, segments[i]),
-                            name=f"hls-segment-{i}",
-                        )
-                        for i in target_indices
-                    }
                     stop_waiter = (
                         asyncio.create_task(stop_event.wait(), name="hls-stop-waiter")
                         if stop_event is not None
                         else None
                     )
 
-                    while segment_tasks:
-                        waiters = set(segment_tasks)
+                    while target_indices or segment_tasks:
+                        while target_indices and len(segment_tasks) < workers:
+                            # Bound the reorder buffer too when an early segment is slow.
+                            if not segment_dir and target_indices[0] >= next_to_write + workers:
+                                break
+                            index = target_indices.popleft()
+                            segment_tasks.add(asyncio.create_task(
+                                fetch_segment(index, segments[index]), name=f"hls-segment-{index}",
+                            ))
+                        waiters: set[asyncio.Task[Any]] = set(segment_tasks)
                         if stop_waiter is not None:
                             waiters.add(stop_waiter)
                         done, _ = await asyncio.wait(
@@ -2737,46 +2758,27 @@ class BaseCore:
                                             f.write(t_data)
                                     await asyncio.to_thread(write_part, tmp_seg, data)
                                     os.replace(tmp_seg, seg_path)
-                                else:
-                                    assert parts is not None
-                                    parts[i] = data # Keep in memory (I/O efficient)
 
-                                progressed += 1 # Fetched +1 segment, so we give back callback
-                                if callback:
-                                    callback(progressed, n)
-                                if progressed >= next_progress_log or progressed == n:
-                                    remaining = n - downloaded_count
-                                    self.logger.debug(
-                                        f"Segment progress: processed={progressed}/{n} "
-                                        f"downloaded={downloaded_count} remaining={remaining}"
-                                    )
-                                    next_progress_log += progress_log_step
+                            progressed += 1
+                            if callback:
+                                callback(progressed, n)
+                            if progressed >= next_progress_log or progressed == n:
+                                self.logger.debug(
+                                    "Segment progress: processed=%s/%s downloaded=%s remaining=%s",
+                                    progressed, n, downloaded_count, n - downloaded_count,
+                                )
+                                next_progress_log += progress_log_step
 
-                            else:
-                                # Handling failure (already retried in fetch_segment_with_semaphore)
-                                progressed += 1
-                                if callback:
-                                    callback(progressed, n)
-                                if progressed >= next_progress_log or progressed == n:
-                                    remaining = n - downloaded_count
-                                    self.logger.debug(
-                                        f"Segment progress: processed={progressed}/{n} "
-                                        f"downloaded={downloaded_count} remaining={remaining}"
-                                    )
-                                    next_progress_log += progress_log_step
-
-                            if not segment_dir and parts is not None:
-                                chunks_to_write = []
-                                while next_to_write < n and parts[next_to_write] is not None:
-                                    if parts[next_to_write]:
-                                        chunks_to_write.append(parts[next_to_write])
+                            if out_fp is not None:
+                                # A failed segment advances the window. The incomplete
+                                # temporary file is discarded after building the report.
+                                parts[i] = data if success else b""
+                                chunks = []
+                                while next_to_write in parts:
+                                    chunks.append(parts.pop(next_to_write))
                                     next_to_write += 1
-                                if chunks_to_write:
-                                    # Write memory chunks to thread to prevent IO block
-                                    def write_chunks(fp: Any, list_of_data: List[bytes]) -> None:
-                                        for c_data in list_of_data:
-                                            fp.write(c_data)
-                                    await asyncio.to_thread(write_chunks, cast(Any, out_fp), chunks_to_write)
+                                if chunks:
+                                    await asyncio.to_thread(out_fp.writelines, chunks)
 
                 finally:
                     if stop_waiter is not None:
@@ -2939,9 +2941,8 @@ class BaseCore:
                             tmp_path,
                             path,
                             callback_remux,
-                            ios_support,
-                            configuration.metadata,
-                            configuration.thumbnail,
+                            metadata=configuration.metadata,
+                            thumbnail=configuration.thumbnail,
                         )
                     )
                     configuration.metadata_written = report.metadata_written
@@ -2995,11 +2996,10 @@ class BaseCore:
         input_path: str,
         output_path: str,
         callback: Callable[[int, int], None] | None = None,
-        ios_support: bool = False,
+        *,
         metadata: Any = None,
         thumbnail: Any = None,
     ) -> bool:
-        del ios_support  # Kept for signature compatibility; FFmpeg copies AAC/H.264 with +faststart
         start_ts = time.perf_counter()
         self.logger.info("Remux start: input=%s output=%s", input_path, output_path)
 

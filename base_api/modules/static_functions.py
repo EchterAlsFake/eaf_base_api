@@ -110,8 +110,6 @@ COMMON_QUALITIES = frozenset({
     1440,
     2160,
 })
-# Kept as an alias for callers that imported the name during the 4.0 rollout.
-ALLOWED_QUALITIES = COMMON_QUALITIES
 
 
 def validate_quality(value: int) -> int:
@@ -334,27 +332,9 @@ def choose_variant(
     return ordered[-1]
 
 
-# Compatibility wrappers for callers of the pre-4.0 helper names.
+# Provider APIs still import this pre-4.0 spelling with the quality keyword.
 def normalize_quality_value(quality: str | int) -> QualityPreference:
     return normalize_quality_preference(quality)
-
-
-def height_from_variant(variant: Any) -> int | None:
-    return quality_from_variant(variant)
-
-
-def pick_by_label(
-    variants: list[dict[str, Any]],
-    label: str,
-) -> dict[str, Any]:
-    return choose_variant(variants, label)
-
-
-def pick_by_height(
-    variants: list[dict[str, Any]],
-    target: int,
-) -> dict[str, Any]:
-    return choose_variant(variants, target)
 
 
 def segment_file_path(segment_dir, index: int, width: int) -> str:
@@ -525,7 +505,7 @@ def log_precondition_failed(logger, response: Response, attempt: int) -> None:
 
     logger.warning(
         "HTTP 412 precondition failed (attempt %d) for %s %s.%s request_headers=%s response_headers=%s body_preview=%s",
-        attempt + 1,
+        attempt,
         getattr(req, "method", "UNKNOWN") if req is not None else "UNKNOWN",
         response.url,
         cond_note,

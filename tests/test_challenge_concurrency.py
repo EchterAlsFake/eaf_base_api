@@ -63,7 +63,8 @@ async def test_concurrent_late_challenges_share_one_solution(monkeypatch, record
     factor = Mock(wraps=base_module.least_factors)
     monkeypatch.setattr(base_module, "least_factors", factor)
 
-    async def request(*, url, cookies, **kwargs):
+    async def request(*, url, **kwargs):
+        cookies = core.session.cookies.get_dict()
         index = int(url.rsplit("/", 1)[1])
         calls[index] += 1
         if calls[index] == 1:
@@ -119,7 +120,8 @@ async def test_cookie_snapshot_waits_for_solver_lock(recorded_sleeps):
             await asyncio.gather(task, return_exceptions=True)
             raise
     await asyncio.wait_for(task, timeout=5)
-    assert request.call_args.kwargs["cookies"]["KEY"] == "updated"
+    assert request.call_args.kwargs["cookies"] is None
+    assert core.session.cookies["KEY"] == "updated"
 
 
 @pytest.mark.asyncio
@@ -131,7 +133,7 @@ async def test_restored_cookie_is_in_request_snapshot():
 
     await core.request("https://www.pornhub.com/video/1")
 
-    assert request.call_args.kwargs["cookies"]["KEY"] == "restored"
+    assert core.session.cookies["KEY"] == "restored"
 
 
 @pytest.mark.asyncio
@@ -144,7 +146,7 @@ async def test_fresh_challenge_can_be_solved_again(monkeypatch, recorded_sleeps)
     await core.request("https://www.pornhub.com/video/1")
 
     assert factor.call_count == 2
-    assert request.call_args.kwargs["cookies"]["KEY"] == "3*5:7:456:1"
+    assert core.session.cookies["KEY"] == "3*5:7:456:1"
     assert sum(recorded_sleeps) == pytest.approx(3.0, abs=0.1)
 
 

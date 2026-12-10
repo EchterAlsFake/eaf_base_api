@@ -1,3 +1,15 @@
+# 5.0.0 — 2026-12-10
+
+- HLS segments share one HTTP attempt budget per segment. The first stalled GET can retry after about one second. Later attempts use the configured timeout, and rate limits honor `Retry-After`.
+- Logging writes to the console and an optional local file. Remove the IP and port arguments from calls to `configure_app_logging`, `BaseCore.enable_logging`, and `Helper`. Pass `overwrite_file` by keyword.
+- Media loaders now raise `LoaderConfigurationError` on circular source dependencies. Multiple failed sources are still reported together in `MediaLoadErrors`.
+- HTTP requests use the session cookie jar's domain and path rules. Text-cache keys distinguish same-name cookies with different scopes.
+- HLS downloads limit scheduled segment tasks to the worker count. In-memory assembly also limits the number of segments waiting for an earlier segment.
+- Transport retries emit one warning per replay and preserve the original traceback on terminal failure. Contextual logs preserve percent-encoded URLs.
+- Remove the unused `DownloadConfigHLS.ios_support` flag. FFmpeg already applies the same remux settings to all outputs.
+- In `base_api.modules.static_functions`, use `COMMON_QUALITIES` for `ALLOWED_QUALITIES`, `quality_from_variant(variant)` for `height_from_variant(variant)`, and `choose_variant(variants, target)` for `pick_by_label` and `pick_by_height`. Labels and numeric heights are both accepted as the target.
+- Require Tenacity 9.2.1 or later for its supported retry-delay parameter.
+
 # 4.3.1 — 2026-11-30
 
 - Build the starting page URL after first-page validation so providers can use the canonical listing URL.
