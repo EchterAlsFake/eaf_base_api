@@ -1,3 +1,10 @@
+# 5.1.0 — 2026-12-24
+
+- Use `await core.prepare_raw_download(url)` to fetch file headers ahead of a new RAW transfer. The core can reuse a successful HEAD response once within 20 seconds. Resuming a partial file still checks the server for current validators, size and range support.
+- Load a single media source through its existing shared task without scheduling an extra task. The new `probe_renditions` helper checks up to three player sources at once and preserves their order.
+- Keep available video grid fields, resolve relative uploader links and support optional uploader IDs, view counts and rating percentages. Missing optional fields stay absent so detail loaders can fill them later.
+- Preserve specific download exceptions and their original causes when adding provider and watch-page context. Cancellation still propagates unchanged.
+
 # 5.0.0 — 2026-12-10
 
 - HLS segments share one HTTP attempt budget per segment. The first stalled GET can retry after about one second. Later attempts use the configured timeout, and rate limits honor `Retry-After`.

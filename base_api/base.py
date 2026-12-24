@@ -623,6 +623,12 @@ class BaseMedia:
                 )
             self._loader_for_source(source)
 
+        # A single source already has a shared task. Avoid wrapping it in
+        # another task and a gather future on every field or iterator load.
+        if len(normalized_sources) == 1:
+            await self._ensure_source(normalized_sources[0], retry_failed=retry_failed)
+            return self
+
         results = await asyncio.gather(
             *(
                 self._ensure_source(source, retry_failed=retry_failed)
@@ -1631,6 +1637,8 @@ class BaseCore:
         self.lock = asyncio.Lock()
         self._delay_lock = asyncio.Lock()
         self._inflight_text_requests: dict[RequestCacheKey, asyncio.Future[str]] = {}
+        # Single-use HEAD results for a few recently selected public files.
+        self._raw_heads = TTLCache(maxsize=8, ttl=20)
         self.latest_key: str | None = None
         self.latest_key_time: float = 0.0
         self._challenge_generation = 0
@@ -1655,6 +1663,7 @@ class BaseCore:
 
     async def close(self) -> None:
         """Close the owned HTTP session and allow the core to be reused later."""
+        self._raw_heads.clear()
         session, self.session = self.session, None
         if session is not None:
             await session.close()
@@ -3060,6 +3069,19 @@ class BaseCore:
             elapsed,
         )
         return metadata_written
+
+    def _raw_head_key(self, url: str):
+        key = self._request_cache_key(
+            url=url, method="HEAD", allow_redirects=True, params=None, data=None,
+            json_data=None, headers={"Accept-Encoding": "identity"}, cookies=None,
+        )
+        return id(self.session), key
+
+    async def prepare_raw_download(self, url: str) -> None:
+        """Warm headers for a selected file. Never start a body, retry or resume."""
+        from base_api.modules.raw_download import prepare_raw
+
+        await prepare_raw(self, url)
 
     async def legacy_download(self, url: str, configuration: DownloadConfigRAW) -> bool:
         """Download a raw stream, preserving the URL and original failure traceback."""

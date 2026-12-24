@@ -109,6 +109,31 @@ def _range(response, start, end=None, total=None):
     return int(match[3])
 
 
+def _metadata(response, url):
+    response.raise_for_status()
+    headers = {name: response.headers.get(name) for name in ("ETag", "Last-Modified")}
+    size = int(response.headers.get("Content-Length", 0))
+    ranges = response.headers.get("Accept-Ranges", "").lower() == "bytes"
+    return str(response.url or url), size, ranges, headers
+
+
+async def prepare_raw(core, url):
+    key = core._raw_head_key(url)
+    if key in core._raw_heads:
+        return
+    response = await core.session.head(
+        url, timeout=min(5, core.configuration.timeout), allow_redirects=True,
+        headers={"Accept-Encoding": "identity"},
+    )
+    try:
+        if response.status_code == 200:
+            info = _metadata(response, url)
+            if info[1] > 0 and key == core._raw_head_key(url):
+                core._raw_heads[key] = info
+    finally:
+        await _close_response(response)
+
+
 async def download_raw(core, url, configuration):
     """Download through the core's real session; checkpoints never infer sparse-file progress."""
     output = Path(configuration.path)
@@ -121,29 +146,30 @@ async def download_raw(core, url, configuration):
     output.parent.mkdir(parents=True, exist_ok=True)
     original_url = url
     size, ranges, headers = 0, False, {}
-    response = None
-    try:
-        response = await session.head(url, timeout=configuration.read_timeout,
-                                      headers={"Accept-Encoding": "identity"}, allow_redirects=True)
-        if response.status_code == 405:
-            await _close_response(response)
-            response = await session.request("GET", url, stream=True, timeout=configuration.read_timeout,
-                                             headers={"Accept-Encoding": "identity"}, allow_redirects=True)
-        response.raise_for_status()
-        headers = {name: response.headers.get(name) for name in ("ETag", "Last-Modified")}
-        size = int(response.headers.get("Content-Length", 0))
-        ranges = response.headers.get("Accept-Ranges", "").lower() == "bytes"
-        if response.url:
-            url = str(response.url)
-    except DownloadCancelled:
-        raise
-    except Exception:
-        # An outage must not turn a persisted partial download into a fresh file.
-        if Path(checkpoint_path).exists():
+    # Resuming always revalidates the live size, ranges and validators.
+    prepared = core._raw_heads.pop(core._raw_head_key(url), None) if core._raw_heads else None
+    if prepared and not Path(checkpoint_path).exists():
+        url, size, ranges, headers = prepared
+    else:
+        response = None
+        try:
+            response = await session.head(url, timeout=configuration.read_timeout,
+                                          headers={"Accept-Encoding": "identity"}, allow_redirects=True)
+            if response.status_code == 405:
+                await _close_response(response)
+                response = None
+                response = await session.request("GET", url, stream=True, timeout=configuration.read_timeout,
+                                                 headers={"Accept-Encoding": "identity"}, allow_redirects=True)
+            url, size, ranges, headers = _metadata(response, url)
+        except DownloadCancelled:
             raise
-        core.logger.warning("RAW metadata unavailable; falling back to linear streaming", exc_info=True)
-    finally:
-        await _close_response(response)
+        except Exception:
+            # An outage must not turn a persisted partial download into a fresh file.
+            if Path(checkpoint_path).exists():
+                raise
+            core.logger.warning("RAW metadata unavailable; falling back to linear streaming", exc_info=True)
+        finally:
+            await _close_response(response)
     mode = "multipart" if configuration.allow_multipart and ranges and size > 0 else "linear"
     width = max(configuration.chunk_size, min(10 * 1024 * 1024, max(1, size // 10)))
     state = _Checkpoint(checkpoint_path, original_url, output, mode, size, width, headers)

@@ -5,16 +5,16 @@ checkout is absent are skipped, so this also works in a standalone base checkout
 """
 import asyncio
 import importlib
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from base_api.modules import errors
-from base_api.modules.config import DownloadConfigHLS, DownloadConfigRAW
-
+from base_api.modules.config import DownloadConfigHLS, DownloadConfigRAW, RuntimeConfig
 
 PROVIDERS = (
     "beeg", "eporner", "hqporner", "missav", "pornhub", "porntrex",
@@ -109,7 +109,7 @@ async def test_download_identifies_real_provider_class(provider, caplog, monkeyp
     video = provider.Video(core=SimpleNamespace(), url=URL)
     with caplog.at_level(logging.ERROR), pytest.raises(errors.DownloadFailed) as caught:
         if provider.__package__ == "eporner_api":
-            await video.download(DownloadConfigRAW(quality="best"), mode="mp4")
+            await video.download(DownloadConfigRAW(quality="best"), mode="h264")
         else:
             await video.download(DownloadConfigHLS(quality="best"))
     name = f"{provider.__name__}.Video"
@@ -123,8 +123,9 @@ async def test_download_identifies_real_provider_class(provider, caplog, monkeyp
 @pytest.mark.asyncio
 async def test_false_download_result_is_not_reported_as_success(provider, caplog):
     core = SimpleNamespace(download=AsyncMock(return_value=False), legacy_download=AsyncMock(return_value=False))
-    with caplog.at_level(logging.ERROR), pytest.raises(errors.DownloadFailed):
+    with caplog.at_level(logging.ERROR), pytest.raises(provider.DownloadFailed, match="Downloader returned False"):
         await download(provider, core)
+    assert core.download.await_count or core.legacy_download.await_count
     assert URL in caplog.text
     assert "Traceback (most recent call last)" in caplog.text
 
@@ -197,6 +198,47 @@ async def test_json_decode_failure_has_request_context(provider, caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["pornhub"], indirect=True)
+async def test_pornhub_exhausted_sources_keep_specific_error_and_cause(provider, tmp_path):
+    local = importlib.import_module("pornhub_api.modules.errors")
+    playlist = "https://cdn.example.test/master.m3u8"
+    original = errors.HTTPStatusError("expired playlist", 404, playlist)
+    core = SimpleNamespace(
+        configuration=RuntimeConfig(), download=AsyncMock(side_effect=original),
+        fetch_text=AsyncMock(return_value='var flashvars_1 = {"mediaDefinitions":[]};'),
+    )
+    video = provider.Video(core=core, url=URL, title="Example", m3u8_base_url=playlist)
+    with pytest.raises(local.SourcesUnavailable) as caught:
+        await video.download(DownloadConfigHLS(quality=144, path=tmp_path))
+    assert core.fetch_text.await_count == 8
+    assert caught.value.__cause__ is original
+    assert caught.value.url == URL
+    assert caught.value.class_name == "pornhub_api.api.Video"
+    assert caught.value.api == provider.__package__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["pornhub"], indirect=True)
+async def test_pornhub_retries_before_mp4_fallback(provider, tmp_path):
+    playlist = "https://cdn.example.test/master.m3u8"
+    mp4 = "https://cdn.example.test/144.mp4"
+    player = {"mediaDefinitions": [{"format": "mp4", "quality": "144", "videoUrl": mp4}]}
+    core = SimpleNamespace(
+        download=AsyncMock(side_effect=errors.HTTPStatusError("expired playlist", 404, playlist)),
+        fetch_text=AsyncMock(return_value=f"var flashvars_1 = {json.dumps(player)};"),
+        request=AsyncMock(), legacy_download=AsyncMock(return_value=True),
+    )
+    video = provider.Video(core=core, url=URL, title="Example", m3u8_base_url=playlist)
+    hls = DownloadConfigHLS(quality=144, path=tmp_path)
+    raw = DownloadConfigRAW(quality=144, path=tmp_path)
+    assert await video.download(hls, backup_configuration=raw) is True
+    assert core.fetch_text.await_count == 4
+    core.request.assert_awaited_once_with(mp4, method="HEAD")
+    core.legacy_download.assert_awaited_once()
+    assert core.legacy_download.await_args.kwargs["url"] == mp4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["pornhub"], indirect=True)
 async def test_login_rejection_logs_client_and_endpoint(provider, caplog):
     client = object.__new__(provider.Client)
     client.logged = False
@@ -214,7 +256,6 @@ async def download(provider, core, *, load_error=None, use_hls=True):
         m3u8_base_url="https://cdn.example.test/master.m3u8", is_hls=use_hls,
         direct_download_urls=["cdn.example.test/720.mp4"],
         cdn_urls=["https://cdn.example.test/720.mp4"], video_qualities=["720"],
-        get_url_by_quality=lambda **_: "https://cdn.example.test/720.mp4",
     )
     name = provider.__name__.split("_")[0]
     raw = DownloadConfigRAW(path="unused.mp4", quality="best", no_title=True)
@@ -224,10 +265,15 @@ async def download(provider, core, *, load_error=None, use_hls=True):
     if name == "youporn":
         return await provider.Video.download(media, configuration=hls, backup_configuration=raw)
     if name == "eporner":
+        url = media.cdn_urls[0]
+        video = provider.Video(core=core, url=URL, title=media.title, parsed_urls={"720p": {"h264": url}})
         core.request = AsyncMock(return_value=SimpleNamespace(
-            url=media.get_url_by_quality(), headers={"Content-Type": "video/mp4"},
+            url=url, headers={"Content-Type": "video/mp4"},
         ))
-        return await provider.Video.download(media, configuration=raw, mode="mp4")
+        with patch.object(provider.Video, "load_fields", media.load_fields):
+            return await video.download(configuration=raw, mode="h264")
+    if name == "pornhub":
+        core.configuration = RuntimeConfig()
     config = raw if name in ("hqporner", "porntrex", "xfreehd") else hls
     return await provider.Video.download(media, configuration=config)
 

@@ -764,7 +764,7 @@ def build_m3u8_master(media_definitions: list[dict[str, Any]] | str | None) -> s
     return "\n".join(m3u8_lines) + "\n"
 
 
-def extract_video_grid(parser, base_url: str, logger) -> list[dict]:
+def extract_video_grid(parser, base_url: str, logger, *, include_stats: bool = False) -> list[dict]:
     """
     Extracts comprehensive video attributes from HTML search results.
     Returns a list of dictionaries.
@@ -791,39 +791,35 @@ def extract_video_grid(parser, base_url: str, logger) -> list[dict]:
         logger.warning("Container found, but no video elements were matched inside.")
         return results
     # 3. Iterate and Extract
-    for index, video in enumerate(videos, start=1):
-        # Base extraction using data-attributes (most reliable) and falling back to text/children
-        video_data = {
-            "video_id": get_attr_safe(video, None, "data-video-id"),
-            "title": get_attr_safe(video, None, "aria-label") or get_text_safe(video, ".video-title-text span"),
-            "video_url": get_attr_safe(video, "a", "href"),
+    for video in videos:
+        href = get_attr_safe(video, None if video.tag == "a" else "a", "href")
+        if not href:
+            continue
+        attrs = video.attributes
+        author = video.css_first(".author-title-text")
+        uploader = get_attr_safe(author, None, "href")
+        image = video.css_first("img.thumb-image")
+        image_attrs = image.attributes if image else {}
+        performers = [p.text(strip=True) for p in video.css(".channel-performer")]
+        row = {
+            "url": urljoin(base_url, href),
+            "video_id": attrs.get("data-video-id"),
+            "title": attrs.get("aria-label") or get_text_safe(video, ".video-title-text span") or image_attrs.get("alt"),
             "duration": get_text_safe(video, ".video-duration span"),
-            "author_name": get_attr_safe(video, None, "data-uploader-name") or get_text_safe(video,
-                                                                                               ".author-title-text"),
-            "uploader_url": get_attr_safe(video, ".author-title-text", "href"),
-            "thumbnail": get_attr_safe(video, "img.thumb-image", "data-src") or get_attr_safe(video,
-                                                                                                  "img.thumb-image",
-                                                                                                  "src"),
-            "preview_video_url": get_attr_safe(video, "img.thumb-image", "data-mediabook"),
+            "author_name": attrs.get("data-uploader-name") or get_text_safe(author),
+            "uploader_url": urljoin(base_url, uploader) if uploader else None,
+            "thumbnail": image_attrs.get("data-src") or image_attrs.get("data-poster") or image_attrs.get("src"),
+            "preview_video_url": image_attrs.get("data-mediabook"),
+            "performers": performers or None,
         }
+        if include_stats:
+            row["uploader_id"] = attrs.get("data-uploader-id")
+            row["uploader_type"] = attrs.get("data-uploader-type")
+            for stat in video.css("span.info-views"):
+                # The localized screen-reader label is a child span.
+                value = stat.text(deep=False, strip=True)
+                if value:
+                    row["rating_percent" if value.endswith("%") else "views"] = value
 
-        # Extract the list of performers separately
-        performer_nodes = video.css(".channel-performer")
-        performers = [p.text(strip=True) for p in performer_nodes] if performer_nodes else []
-        video_data["performers"] = performers if performers else None
-        # Clean up and validate specific fields
-
-        if video_data["video_url"]:
-            video_data["url"] = urljoin(base_url, video_data["video_url"])
-
-        # 4. Handle Edge Cases & Logging
-        missing_attrs = [key for key, value in video_data.items() if value is None]
-        video_data.pop("video_url")
-        if missing_attrs:
-            # Create a useful identifier for the log (use video_id if it exists, else the loop index)
-            identifier = video_data.get('video_id') or f"Index #{index}"
-            logger.warning("Video %s (%s) is missing attributes: %s", identifier, video_data.get("url"), ', '.join(missing_attrs))
-        if video_data.get("url"):
-            results.append(video_data)
-
+        results.append({k: v for k, v in row.items() if v is not None})
     return results

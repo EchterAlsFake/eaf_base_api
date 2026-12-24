@@ -1,5 +1,6 @@
 """Small shared request and download helpers for the provider APIs."""
 
+import asyncio
 import copy
 import json
 import os
@@ -10,6 +11,24 @@ from base_api.modules import errors
 from base_api.modules.logger import class_name, get_logger, log_context
 from base_api.modules.static_functions import strip_title
 from base_api.modules.urls import same_site_url
+
+
+async def probe_renditions(items, inspect):
+    """Probe a few independent player labels concurrently in player order.
+
+    Bound both requests and scheduled tasks. Join siblings before propagating
+    the original provider error so no probe outlives the caller's session.
+    """
+    from itertools import batched
+
+    results = []
+    for group in batched(items, 3):
+        batch = await asyncio.gather(*(inspect(item) for item in group), return_exceptions=True)
+        for value in batch:
+            if isinstance(value, BaseException):
+                raise value
+            results.append(value)
+    return results
 
 
 async def fetch_content(core, url: str, *, logger, owner=None, get_json=False,
@@ -85,6 +104,11 @@ def download_errors(error_type=errors.DownloadFailed):
                     raise
                 except Exception as error:
                     logger.exception("Download failed: %s", error)
+                    # Preserve more specific failures that callers handle separately,
+                    # e.g. exhausted sources after a provider's recovery attempts.
+                    if isinstance(error, error_type) and type(error) is not error_type:
+                        error.url, error.class_name, error.api = media.url, name, api
+                        raise
                     raise error_type(f"Download failed in {name} ({api}) for {media.url}: {error}",
                                      url=media.url, class_name=name, api=api) from error
         return wrapped
